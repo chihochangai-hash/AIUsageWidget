@@ -1,0 +1,22 @@
+# Backups & build artifacts
+_backup_*/
+build/
+dist/
+*.spec
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local runtime state, secrets, logs & private desktop screenshots
+config.json
+jobs.json
+secrets.dpapi.json
+*.dpapi.json
+*.log
+screenshot_*.png
+assets/app.png
