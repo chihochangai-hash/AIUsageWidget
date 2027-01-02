@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import base64
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 import shutil
 import sqlite3
 import subprocess
+import threading
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
+import webbrowser
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -51,7 +59,7 @@ PROVIDERS: list[ProviderMeta] = [
         name="Gemini / Google AI",
         short_name="Gemini",
         color="#4285f4",
-        source_summary="偵測 ~/.gemini 本機環境、Gemini API 金鑰或每日重置計時",
+        source_summary="自動讀取 Antigravity Cockpit / IDE 帳號配額與冷卻，或 Gemini API 金鑰",
         supports_api_key=True,
         api_key_label="Gemini API Key（選填，用於金鑰驗證與短訊啟動）",
         default_cooldown_hours=24.0,
@@ -220,7 +228,10 @@ def detect_local_providers() -> dict[str, bool]:
         or (home / ".cursor").exists()
     )
     detected["gemini"] = (
-        (home / ".gemini" / "oauth_creds.json").exists()
+        (home / ".antigravity_cockpit" / "accounts.json").exists()
+        or (home / ".antigravity_tools" / "accounts.json").exists()
+        or (appdata / "Antigravity" / "User" / "globalStorage" / "state.vscdb").exists()
+        or (home / ".gemini" / "oauth_creds.json").exists()
         or (home / ".gemini" / "antigravity").exists()
         or shutil.which("gemini") is not None
     )
@@ -624,13 +635,889 @@ def fetch_cursor(cfg: dict[str, Any], secrets: dict[str, str]) -> ProviderStatus
 
 
 # ---------- 4. Gemini / Google AI ----------
+_ANTIGRAVITY_TOKEN_URL = "https://oauth2.googleapis.com/token"
+_ANTIGRAVITY_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+_ANTIGRAVITY_USERINFO_URL = "https://www.googleapis.com/oauth2/v2/userinfo"
+_ANTIGRAVITY_OAUTH_SCOPES = (
+    "https://www.googleapis.com/auth/cloud-platform",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile",
+    "https://www.googleapis.com/auth/cclog",
+    "https://www.googleapis.com/auth/experimentsandconfigs",
+)
+_ANTIGRAVITY_OAUTH_CLIENT_CACHE: Optional[tuple[str, str]] = None
+
+
+def _get_antigravity_oauth_client() -> tuple[str, str]:
+    """Read Google OAuth client_id/client_secret from local Antigravity Cockpit extension or env vars."""
+    global _ANTIGRAVITY_OAUTH_CLIENT_CACHE
+    if _ANTIGRAVITY_OAUTH_CLIENT_CACHE:
+        return _ANTIGRAVITY_OAUTH_CLIENT_CACHE
+
+    cid = os.environ.get("ANTIGRAVITY_CLIENT_ID", "").strip()
+    csec = os.environ.get("ANTIGRAVITY_CLIENT_SECRET", "").strip()
+    if cid and csec:
+        _ANTIGRAVITY_OAUTH_CLIENT_CACHE = (cid, csec)
+        return cid, csec
+
+    import re
+
+    home = Path.home()
+    ext_roots = (
+        home / ".antigravity" / "extensions",
+        home / ".vscode" / "extensions",
+    )
+    for root in ext_roots:
+        if not root.exists():
+            continue
+        for ext_dir in sorted(root.glob("*cockpit*"), reverse=True):
+            cfile = ext_dir / "out" / "constants.js"
+            if not cfile.exists():
+                continue
+            try:
+                text = cfile.read_text(encoding="utf-8", errors="ignore")
+                m_id = re.search(r'CLIENT_ID\s*=\s*["\']([^"\']+)["\']', text)
+                m_sec = re.search(r'CLIENT_SECRET\s*=\s*["\']([^"\']+)["\']', text)
+                if m_id and m_sec:
+                    _ANTIGRAVITY_OAUTH_CLIENT_CACHE = (m_id.group(1), m_sec.group(1))
+                    return _ANTIGRAVITY_OAUTH_CLIENT_CACHE
+            except Exception:
+                continue
+
+    return "", ""
+_ANTIGRAVITY_USER_AGENT = "Antigravity/4.1.29 (Windows NT 10.0; Win64; x64) Chrome/132.0.6834.160 Electron/39.2.3"
+_ANTIGRAVITY_LOAD_CODE_ASSIST_ENDPOINTS = (
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
+)
+_ANTIGRAVITY_QUOTA_ENDPOINTS = (
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels",
+)
+_ANTIGRAVITY_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _pb_read_varint(buf: bytes, off: int) -> tuple[int, int]:
+    res = 0
+    shift = 0
+    while off < len(buf):
+        b = buf[off]
+        off += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    return res, off
+
+
+def _pb_get_field(buf: bytes, target_field: int) -> Any:
+    off = 0
+    while off < len(buf):
+        tag, off = _pb_read_varint(buf, off)
+        wire = tag & 7
+        fnum = tag >> 3
+        if wire == 2:
+            ln, off = _pb_read_varint(buf, off)
+            val = buf[off : off + ln]
+            off += ln
+            if fnum == target_field:
+                return val
+        elif wire == 0:
+            val, off = _pb_read_varint(buf, off)
+            if fnum == target_field:
+                return val
+        elif wire == 1:
+            off += 8
+        elif wire == 5:
+            off += 4
+        else:
+            break
+    return None
+
+
+def _load_antigravity_vscdb_token() -> Optional[dict[str, Any]]:
+    db_path = Path(os.environ.get("APPDATA", "")) / "Antigravity" / "User" / "globalStorage" / "state.vscdb"
+    if not db_path.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        cur = con.cursor()
+        rows = dict(
+            cur.execute(
+                "SELECT key, value FROM ItemTable WHERE key IN ('antigravityUnifiedStateSync.oauthToken', 'antigravityAuthStatus')"
+            ).fetchall()
+        )
+        con.close()
+    except Exception:
+        return None
+
+    raw_b64 = rows.get("antigravityUnifiedStateSync.oauthToken")
+    if not raw_b64 or not isinstance(raw_b64, str):
+        return None
+
+    try:
+        outer = base64.b64decode(raw_b64)
+        inner = _pb_get_field(outer, 1)
+        if not isinstance(inner, (bytes, bytearray)):
+            return None
+        f2 = _pb_get_field(inner, 2)
+        if not isinstance(f2, (bytes, bytearray)):
+            return None
+        inner2_f1 = _pb_get_field(f2, 1)
+        oauth_b64 = (inner2_f1 if isinstance(inner2_f1, (bytes, bytearray)) else f2).decode("utf-8", errors="ignore").strip()
+        if not oauth_b64:
+            return None
+        pad = "=" * (-len(oauth_b64) % 4)
+        oauth = base64.b64decode(oauth_b64 + pad)
+        at_b = _pb_get_field(oauth, 1)
+        rt_b = _pb_get_field(oauth, 3)
+        ts_b = _pb_get_field(oauth, 4)
+        access_token = at_b.decode("utf-8", errors="ignore").strip() if isinstance(at_b, (bytes, bytearray)) else ""
+        refresh_token = rt_b.decode("utf-8", errors="ignore").strip() if isinstance(rt_b, (bytes, bytearray)) else ""
+        expiry = _pb_get_field(ts_b, 1) if isinstance(ts_b, (bytes, bytearray)) else 0
+        if not access_token and not refresh_token:
+            return None
+        email = ""
+        raw_auth = rows.get("antigravityAuthStatus")
+        if raw_auth and isinstance(raw_auth, str):
+            try:
+                auth_obj = json.loads(raw_auth) or {}
+                if isinstance(auth_obj, dict):
+                    email = str(auth_obj.get("email") or "").strip()
+            except Exception:
+                pass
+        return {
+            "source": "Antigravity IDE",
+            "email": email,
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expiry": float(expiry or 0),
+        }
+    except Exception:
+        return None
+
+
+def _get_cockpit_data_dir() -> Optional[Path]:
+    home = Path.home()
+    for base_dir in (home / ".antigravity_cockpit", home / ".antigravity_tools"):
+        if (base_dir / "accounts.json").exists() and (base_dir / "accounts").exists():
+            return base_dir
+    return None
+
+
+def list_antigravity_accounts() -> list[dict[str, Any]]:
+    """Return all Antigravity Cockpit accounts, including those with missing/corrupt token files."""
+    base_dir = _get_cockpit_data_dir()
+    if not base_dir:
+        return []
+    index_file = base_dir / "accounts.json"
+    accounts_dir = base_dir / "accounts"
+    try:
+        idx = json.loads(index_file.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+
+    current_id = str(idx.get("current_account_id") or "")
+    index_meta: dict[str, dict[str, Any]] = {}
+    ordered_ids: list[str] = []
+    if current_id:
+        ordered_ids.append(current_id)
+    for item in idx.get("accounts") or []:
+        aid = str(item.get("id") or "")
+        if aid:
+            index_meta[aid] = item
+            if aid not in ordered_ids:
+                ordered_ids.append(aid)
+    for fpath in sorted(accounts_dir.glob("*.json")):
+        aid = fpath.stem
+        if aid not in ordered_ids:
+            ordered_ids.append(aid)
+
+    seen: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for aid in ordered_ids:
+        if aid in seen:
+            continue
+        seen.add(aid)
+        acc_file = accounts_dir / f"{aid}.json"
+        meta_item = index_meta.get(aid) or {}
+        email = str(meta_item.get("email") or "").strip()
+        name = str(meta_item.get("name") or "").strip()
+        needs_login = False
+
+        if acc_file.exists():
+            try:
+                raw = acc_file.read_text(encoding="utf-8").strip()
+                if not raw:
+                    needs_login = True
+                else:
+                    acc = json.loads(raw)
+                    if acc.get("disabled"):
+                        continue
+                    tok = acc.get("token") or {}
+                    email = str(acc.get("email") or tok.get("email") or email or aid).strip()
+                    name = str(acc.get("name") or name).strip()
+                    if not tok.get("access_token") and not tok.get("refresh_token"):
+                        needs_login = True
+            except Exception:
+                needs_login = True
+        else:
+            needs_login = True
+
+        if not email:
+            continue
+
+        result.append(
+            {
+                "id": aid,
+                "email": email,
+                "name": name,
+                "is_current": aid == current_id,
+                "needs_login": needs_login,
+            }
+        )
+    return result
+
+
+def add_antigravity_account_oauth(timeout_sec: int = 180) -> tuple[bool, str]:
+    """Run local Google OAuth callback server (same as Cockpit) to add or repair an account."""
+    result_box: dict[str, Any] = {"code": None, "error": None}
+    done_evt = threading.Event()
+
+    class _CallbackHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/favicon.ico":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if parsed.path == "/oauth-callback":
+                qs = urllib.parse.parse_qs(parsed.query)
+                code = (qs.get("code") or [""])[0]
+                err = (qs.get("error") or [""])[0]
+                if code:
+                    result_box["code"] = code
+                    body = (
+                        "<html><meta charset='utf-8'><body style='font-family:sans-serif;background:#0f172a;color:#f8fafc;text-align:center;padding:48px;'>"
+                        "<h2>授權成功！</h2><p>已將帳號加入 AIUsageWidget / Antigravity Cockpit，此分頁可關閉。</p>"
+                        "<script>setTimeout(function(){window.close();}, 1800);</script></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                else:
+                    result_box["error"] = err or "未收到授權碼"
+                    body = (
+                        f"<html><meta charset='utf-8'><body style='font-family:sans-serif;padding:40px;'>"
+                        f"<h2>授權失敗</h2><p>{result_box['error']}</p></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(400)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                done_evt.set()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    try:
+        server = HTTPServer(("127.0.0.1", 0), _CallbackHandler)
+    except Exception as e:
+        return False, f"無法啟動本機 OAuth 服務: {str(e)[:50]}"
+
+    port = server.server_address[1]
+    redirect_uri = f"http://127.0.0.1:{port}/oauth-callback"
+    server.timeout = 1.0
+
+    def _serve() -> None:
+        deadline = time.time() + timeout_sec
+        while not done_evt.is_set() and time.time() < deadline:
+            server.handle_request()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+
+    th = threading.Thread(target=_serve, daemon=True)
+    th.start()
+
+    client_id, client_secret = _get_antigravity_oauth_client()
+    if not client_id or not client_secret:
+        return False, "找不到本機 Antigravity Cockpit 外掛的 OAuth 設定"
+
+    params = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": " ".join(_ANTIGRAVITY_OAUTH_SCOPES),
+            "access_type": "offline",
+            "prompt": "consent",
+            "include_granted_scopes": "true",
+        }
+    )
+    auth_url = f"{_ANTIGRAVITY_AUTH_URL}?{params}"
+    webbrowser.open(auth_url)
+
+    done_evt.wait(timeout=timeout_sec)
+    if not result_box["code"]:
+        return False, result_box["error"] or "授權逾時或已取消"
+
+    try:
+        token_body = urllib.parse.urlencode(
+            {
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "code": result_box["code"],
+                "redirect_uri": redirect_uri,
+                "grant_type": "authorization_code",
+            }
+        ).encode("utf-8")
+        tok_data = _http_json(
+            _ANTIGRAVITY_TOKEN_URL,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+            body=token_body,
+        )
+        access_token = str(tok_data.get("access_token") or "").strip()
+        refresh_token = str(tok_data.get("refresh_token") or "").strip()
+        expires_in = int(tok_data.get("expires_in") or 3600)
+        if not access_token:
+            return False, "Google 未回傳 access_token"
+
+        userinfo = _http_json(
+            _ANTIGRAVITY_USERINFO_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        email = str(userinfo.get("email") or "").strip()
+        name = str(userinfo.get("name") or "").strip()
+        if not email:
+            return False, "無法取得 Google 帳號 Email"
+
+        # Save into ~/.antigravity_cockpit (shared with Antigravity Cockpit extension)
+        base_dir = _get_cockpit_data_dir() or (Path.home() / ".antigravity_cockpit")
+        accounts_dir = base_dir / "accounts"
+        accounts_dir.mkdir(parents=True, exist_ok=True)
+        index_file = base_dir / "accounts.json"
+
+        idx: dict[str, Any] = {"accounts": [], "current_account_id": None}
+        if index_file.exists():
+            try:
+                idx = json.loads(index_file.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        idx_accounts = idx.get("accounts") or []
+
+        now_ms = int(time.time() * 1000)
+        existing_entry = next((a for a in idx_accounts if str(a.get("email") or "").lower() == email.lower()), None)
+        if existing_entry and existing_entry.get("id"):
+            account_id = str(existing_entry["id"])
+            acc_file = accounts_dir / f"{account_id}.json"
+            acc_obj: dict[str, Any] = {}
+            if acc_file.exists():
+                try:
+                    raw = acc_file.read_text(encoding="utf-8").strip()
+                    if raw:
+                        acc_obj = json.loads(raw)
+                except Exception:
+                    acc_obj = {}
+            if not acc_obj:
+                acc_obj = {
+                    "id": account_id,
+                    "email": email,
+                    "name": name,
+                    "created_at": existing_entry.get("created_at") or now_ms,
+                    "disabled": False,
+                }
+            # Preserve existing refresh_token if Google didn't return a new one
+            if not refresh_token:
+                refresh_token = str((acc_obj.get("token") or {}).get("refresh_token") or "")
+        else:
+            account_id = str(uuid.uuid4())
+            acc_obj = {
+                "id": account_id,
+                "email": email,
+                "name": name,
+                "created_at": now_ms,
+                "disabled": False,
+            }
+            idx_accounts.append(
+                {
+                    "id": account_id,
+                    "email": email,
+                    "name": name,
+                    "created_at": now_ms,
+                    "last_used": now_ms,
+                }
+            )
+            if not idx.get("current_account_id"):
+                idx["current_account_id"] = account_id
+
+        acc_obj["email"] = email
+        acc_obj["name"] = name or acc_obj.get("name") or ""
+        acc_obj["disabled"] = False
+        acc_obj["last_used"] = now_ms
+        acc_obj["token"] = {
+            "access_token": access_token,
+            "refresh_token": refresh_token,
+            "expiry_timestamp": int(time.time()) + expires_in,
+            "email": email,
+        }
+
+        for a in idx_accounts:
+            if str(a.get("id") or "") == account_id:
+                a["name"] = acc_obj["name"]
+                a["last_used"] = now_ms
+        idx["accounts"] = idx_accounts
+
+        (accounts_dir / f"{account_id}.json").write_text(
+            json.dumps(acc_obj, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        index_file.write_text(json.dumps(idx, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        if refresh_token:
+            _ANTIGRAVITY_TOKEN_CACHE[refresh_token] = (access_token, time.time() + expires_in)
+        return True, f"已新增／更新帳號：{email}"
+    except Exception as e:
+        return False, f"新增帳號失敗: {str(e)[:60]}"
+
+
+def switch_antigravity_cockpit_account(account_id: str) -> tuple[bool, str]:
+    """Switch active current_account_id in ~/.antigravity_cockpit/accounts.json."""
+    base_dir = _get_cockpit_data_dir()
+    if not base_dir:
+        return False, "找不到 Antigravity Cockpit 帳號資料夾"
+    index_file = base_dir / "accounts.json"
+    acc_file = base_dir / "accounts" / f"{account_id}.json"
+    if not acc_file.exists():
+        return False, "找不到指定帳號檔案"
+    try:
+        idx = json.loads(index_file.read_text(encoding="utf-8"))
+        idx["current_account_id"] = account_id
+        now_ts = int(time.time())
+        for item in idx.get("accounts") or []:
+            if str(item.get("id") or "") == account_id:
+                item["last_used"] = now_ts
+        index_file.write_text(json.dumps(idx, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        acc = json.loads(acc_file.read_text(encoding="utf-8"))
+        acc["last_used"] = now_ts
+        acc_file.write_text(json.dumps(acc, indent=2, ensure_ascii=False), encoding="utf-8")
+        email = str(acc.get("email") or account_id)
+        return True, f"已切換 Cockpit 當前帳號：{email}"
+    except Exception as e:
+        return False, f"切換失敗: {str(e)[:50]}"
+
+
+def _load_antigravity_cockpit_token(account_id: Optional[str] = None) -> Optional[dict[str, Any]]:
+    base_dir = _get_cockpit_data_dir()
+    if not base_dir:
+        return None
+    index_file = base_dir / "accounts.json"
+    accounts_dir = base_dir / "accounts"
+    try:
+        idx = json.loads(index_file.read_text(encoding="utf-8"))
+        accounts = idx.get("accounts") or []
+        current_id = str(idx.get("current_account_id") or "")
+        candidate_ids: list[str] = []
+        if account_id:
+            candidate_ids.append(str(account_id))
+        else:
+            if current_id:
+                candidate_ids.append(current_id)
+            for a in accounts:
+                aid = str(a.get("id") or "")
+                if aid and aid not in candidate_ids:
+                    candidate_ids.append(aid)
+
+        for aid in candidate_ids:
+            acc_file = accounts_dir / f"{aid}.json"
+            if not acc_file.exists():
+                continue
+            acc = json.loads(acc_file.read_text(encoding="utf-8"))
+            if acc.get("disabled"):
+                continue
+            tok = acc.get("token") or {}
+            access_token = str(tok.get("access_token") or "").strip()
+            refresh_token = str(tok.get("refresh_token") or "").strip()
+            if not access_token and not refresh_token:
+                continue
+            expiry = float(tok.get("expiry_timestamp") or 0)
+            if expiry > 1e12:
+                expiry = expiry / 1000.0
+            email = str(acc.get("email") or tok.get("email") or "").strip()
+            return {
+                "id": aid,
+                "is_current": aid == current_id,
+                "source": "Antigravity Cockpit",
+                "email": email,
+                "access_token": access_token,
+                "refresh_token": refresh_token,
+                "expiry": expiry,
+            }
+    except Exception:
+        return None
+    return None
+
+
+def _refresh_antigravity_token(refresh_token: str) -> tuple[str, float]:
+    client_id, client_secret = _get_antigravity_oauth_client()
+    if not client_id or not client_secret:
+        raise ValueError("找不到本機 Antigravity Cockpit OAuth 設定")
+    body = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+            "grant_type": "refresh_token",
+        }
+    ).encode("utf-8")
+    data = _http_json(
+        _ANTIGRAVITY_TOKEN_URL,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+        body=body,
+    )
+    access_token = str(data.get("access_token") or "").strip()
+    expires_in = float(data.get("expires_in") or 3600)
+    if not access_token:
+        raise ValueError("OAuth refresh 未回傳 access_token")
+    expiry = time.time() + expires_in
+    _ANTIGRAVITY_TOKEN_CACHE[refresh_token] = (access_token, expiry)
+    return access_token, expiry
+
+
+def _format_antigravity_tier(tier: Optional[str]) -> str:
+    if not tier:
+        return "Antigravity"
+    t_low = tier.lower()
+    if "ultra" in t_low:
+        return "Ultra"
+    if "pro" in t_low:
+        return "Pro"
+    if "free" in t_low:
+        return "Free"
+    return tier.replace("-tier", "").replace("_", " ").title()
+
+
+def _classify_gemini_series(model_name: str) -> str:
+    low = model_name.lower()
+    if "pro" in low:
+        return "Gemini Pro"
+    if "image" in low or "banana" in low:
+        return "Gemini Image"
+    if "flash" in low:
+        return "Gemini Flash"
+    return "Gemini"
+
+
+def _query_antigravity_quota(access_token: str) -> tuple[Optional[str], dict[str, Any]]:
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "User-Agent": _ANTIGRAVITY_USER_AGENT,
+        "Content-Type": "application/json",
+    }
+    project_id: Optional[str] = None
+    tier: Optional[str] = None
+    for ep in _ANTIGRAVITY_LOAD_CODE_ASSIST_ENDPOINTS:
+        try:
+            res = _http_json(
+                ep,
+                headers=headers,
+                method="POST",
+                body=json.dumps({"metadata": {"ideType": "ANTIGRAVITY"}}).encode("utf-8"),
+            )
+            project_id = res.get("cloudaicompanionProject") or project_id
+            paid_tier = res.get("paidTier") if isinstance(res.get("paidTier"), dict) else {}
+            curr_tier = res.get("currentTier") if isinstance(res.get("currentTier"), dict) else {}
+            tier = paid_tier.get("id") or curr_tier.get("id") or tier
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise
+            continue
+        except Exception:
+            continue
+
+    final_project = project_id or "bamboo-precept-lgxtn"
+    last_err: Optional[Exception] = None
+    for ep in _ANTIGRAVITY_QUOTA_ENDPOINTS:
+        try:
+            res = _http_json(
+                ep,
+                headers=headers,
+                method="POST",
+                body=json.dumps({"project": final_project}).encode("utf-8"),
+            )
+            return tier, res
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise
+            last_err = e
+            continue
+        except Exception as e:
+            last_err = e
+            continue
+    if last_err:
+        raise last_err
+    return tier, {}
+
+
+def _fetch_antigravity_single_cred(
+    cred: dict[str, Any],
+) -> tuple[Optional[str], list[UsageWindow], str]:
+    """Fetch tier and Gemini usage windows for a single Antigravity credential dict."""
+    access_token = cred["access_token"]
+    refresh_token = cred["refresh_token"]
+    expiry = float(cred.get("expiry") or 0)
+
+    if refresh_token and refresh_token in _ANTIGRAVITY_TOKEN_CACHE:
+        cached_tok, cached_exp = _ANTIGRAVITY_TOKEN_CACHE[refresh_token]
+        if time.time() < cached_exp - 60:
+            access_token = cached_tok
+            expiry = cached_exp
+
+    try:
+        if (not access_token or (expiry > 0 and time.time() > expiry - 60)) and refresh_token:
+            access_token, expiry = _refresh_antigravity_token(refresh_token)
+
+        try:
+            tier, quota_res = _query_antigravity_quota(access_token)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and refresh_token:
+                access_token, expiry = _refresh_antigravity_token(refresh_token)
+                tier, quota_res = _query_antigravity_quota(access_token)
+            else:
+                raise
+
+        models_map = quota_res.get("models") if isinstance(quota_res, dict) else {}
+        if not isinstance(models_map, dict) or not models_map:
+            return tier, [], "未回傳模型配額"
+
+        entries: list[tuple[str, str, float, Optional[datetime]]] = []
+        for m_name, info in sorted(models_map.items()):
+            if not isinstance(info, dict) or "gemini" not in m_name.lower():
+                continue
+            qi = info.get("quotaInfo")
+            if not isinstance(qi, dict):
+                continue
+            rem_frac = qi.get("remainingFraction")
+            reset_dt = _parse_dt(qi.get("resetTime"))
+            if rem_frac is None:
+                continue
+            rem_pct = max(0.0, min(100.0, float(rem_frac) * 100.0))
+            series = _classify_gemini_series(m_name)
+            entries.append((series, m_name, rem_pct, reset_dt))
+
+        if not entries:
+            return tier, [], "無可用 Gemini 配額"
+
+        pool_keys = {(round(rem, 1), rdt.isoformat() if rdt else "") for _, _, rem, rdt in entries}
+        windows: list[UsageWindow] = []
+        if len(pool_keys) == 1:
+            rem_pct = entries[0][2]
+            reset_dt = entries[0][3]
+            used_pct = max(0.0, min(100.0, 100.0 - rem_pct))
+            windows.append(
+                UsageWindow(
+                    label="Gemini 配額",
+                    used_percent=used_pct,
+                    resets_at=reset_dt,
+                    detail=f"剩 {rem_pct:.0f}% ({len(entries)} 模型共用)",
+                )
+            )
+        else:
+            by_series: dict[str, list[tuple[str, float, Optional[datetime]]]] = {}
+            for series, m_name, rem_pct, reset_dt in entries:
+                by_series.setdefault(series, []).append((m_name, rem_pct, reset_dt))
+            priority = {"Gemini Pro": 0, "Gemini Flash": 1, "Gemini": 2, "Gemini Image": 3}
+            for series in sorted(by_series.keys(), key=lambda s: (priority.get(s, 9), s)):
+                items = by_series[series]
+                worst = min(items, key=lambda x: x[1])
+                rem_pct = worst[1]
+                reset_dt = worst[2]
+                used_pct = max(0.0, min(100.0, 100.0 - rem_pct))
+                windows.append(
+                    UsageWindow(
+                        label=series,
+                        used_percent=used_pct,
+                        resets_at=reset_dt,
+                        detail=f"剩 {rem_pct:.0f}%",
+                    )
+                )
+        return tier, windows[:3], ""
+    except urllib.error.HTTPError as e:
+        return None, [], f"HTTP {e.code}"
+    except Exception as e:
+        return None, [], str(e)[:40]
+
+
+def _short_email_label(email: str, is_current: bool) -> str:
+    base = email.split("@")[0] if "@" in email else email
+    if len(base) > 16:
+        base = base[:15] + "…"
+    return f"★ {base}" if is_current else base
+
+
+def _fetch_gemini_multi_accounts(cfg: dict[str, Any]) -> tuple[Optional[ProviderStatus], str]:
+    meta = PROVIDER_MAP["gemini"]
+    now = datetime.now(timezone.utc)
+    accounts = list_antigravity_accounts()
+    if not accounts:
+        return None, ""
+
+    monitored_ids = set(cfg.get("gemini_monitored_accounts") or [])
+    if monitored_ids:
+        target_accounts = [a for a in accounts if a["id"] in monitored_ids]
+        if not target_accounts:
+            target_accounts = accounts
+    else:
+        target_accounts = accounts
+
+    def _query_one(acc_meta: dict[str, Any]) -> tuple[bool, str, UsageWindow]:
+        lbl = _short_email_label(acc_meta["email"], acc_meta["is_current"])
+        if acc_meta.get("needs_login"):
+            return (
+                acc_meta["is_current"],
+                acc_meta["email"],
+                UsageWindow(label=lbl, used_percent=None, resets_at=None, detail="憑證損毀(點➕重登)"),
+            )
+        cred = _load_antigravity_cockpit_token(account_id=acc_meta["id"])
+        if not cred:
+            return (
+                acc_meta["is_current"],
+                acc_meta["email"],
+                UsageWindow(label=lbl, used_percent=None, resets_at=None, detail="無憑證(點➕重登)"),
+            )
+        tier, wins, err = _fetch_antigravity_single_cred(cred)
+        tier_lbl = _format_antigravity_tier(tier) if tier else ""
+        if wins:
+            # Pick the most constrained window (highest used_percent)
+            worst = max(wins, key=lambda w: w.used_percent if w.used_percent is not None else -1.0)
+            used_pct = worst.used_percent if worst.used_percent is not None else 0.0
+            rem_pct = max(0.0, min(100.0, 100.0 - used_pct))
+            prefix = f"{tier_lbl} · " if tier_lbl else ""
+            return (
+                acc_meta["is_current"],
+                acc_meta["email"],
+                UsageWindow(
+                    label=lbl,
+                    used_percent=used_pct,
+                    resets_at=worst.resets_at,
+                    detail=f"{prefix}剩 {rem_pct:.0f}%",
+                ),
+            )
+        return (
+            acc_meta["is_current"],
+            acc_meta["email"],
+            UsageWindow(label=lbl, used_percent=None, resets_at=None, detail=err or "查詢失敗"),
+        )
+
+    rows: list[tuple[bool, str, UsageWindow]] = []
+    max_workers = min(5, max(1, len(target_accounts)))
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = [ex.submit(_query_one, a) for a in target_accounts]
+        for fut in as_completed(futs):
+            try:
+                rows.append(fut.result())
+            except Exception:
+                continue
+
+    if not rows:
+        return None, "多帳號查詢無結果"
+
+    # Sort: current account first, then lowest used_percent (most available), then email
+    rows.sort(
+        key=lambda r: (
+            0 if r[0] else 1,
+            r[2].used_percent if r[2].used_percent is not None else 999.0,
+            r[1].lower(),
+        )
+    )
+    windows = [r[2] for r in rows]
+    avail_cnt = sum(1 for w in windows if w.used_percent is not None and w.used_percent < 100.0)
+    return (
+        ProviderStatus(
+            provider_id="gemini",
+            name=meta.name,
+            short_name=meta.short_name,
+            color=meta.color,
+            plan=f"多帳號 ({len(windows)})",
+            windows=windows,
+            source_label="Antigravity Cockpit 多帳號監控",
+            status_text=f"★ 當前帳號 | 可用 {avail_cnt}/{len(windows)} 組",
+            last_updated=now,
+            auto_detected=True,
+        ),
+        "",
+    )
+
+
+def _fetch_gemini_from_antigravity(cfg: dict[str, Any]) -> tuple[Optional[ProviderStatus], str]:
+    meta = PROVIDER_MAP["gemini"]
+    now = datetime.now(timezone.utc)
+
+    mode = str(cfg.get("gemini_account_mode") or "all")
+    selected_id = str(cfg.get("gemini_selected_account") or "").strip()
+
+    if mode == "all":
+        multi_st, multi_err = _fetch_gemini_multi_accounts(cfg)
+        if multi_st:
+            return multi_st, ""
+        # Fallback to single if no cockpit accounts directory
+        if multi_err:
+            return None, multi_err
+
+    if mode == "single" and selected_id:
+        cred = _load_antigravity_cockpit_token(account_id=selected_id)
+    else:
+        # "follow" mode: prefer active Antigravity IDE DB token if logged in, else Cockpit current account
+        cred = _load_antigravity_vscdb_token() or _load_antigravity_cockpit_token()
+
+    if not cred:
+        return None, ""
+
+    tier, windows, err = _fetch_antigravity_single_cred(cred)
+    if not windows:
+        return None, f"Antigravity {err}" if err else "Antigravity 查詢失敗"
+
+    email = cred.get("email") or ""
+    prefix = "★ " if cred.get("is_current") else ""
+    status_text = f"帳號: {prefix}{email}" if email else ""
+    return (
+        ProviderStatus(
+            provider_id="gemini",
+            name=meta.name,
+            short_name=meta.short_name,
+            color=meta.color,
+            plan=_format_antigravity_tier(tier),
+            windows=windows,
+            source_label=f"{cred['source']} 即時查詢",
+            status_text=status_text,
+            last_updated=now,
+            auto_detected=True,
+        ),
+        "",
+    )
+
+
 def fetch_gemini(cfg: dict[str, Any], secrets: dict[str, str]) -> ProviderStatus:
     meta = PROVIDER_MAP["gemini"]
     now = datetime.now(timezone.utc)
+
+    # 1. Antigravity Cockpit / IDE OAuth real-time quota & cooldown
+    ag_status, ag_err = _fetch_gemini_from_antigravity(cfg)
+    if ag_status:
+        return ag_status
+
     api_key = secrets.get("gemini_api_key", "").strip()
     detected = detect_local_providers().get("gemini", False)
     plan = ""
-    status_text = ""
+    status_text = ag_err
 
     if api_key:
         try:
@@ -641,7 +1528,7 @@ def fetch_gemini(cfg: dict[str, Any], secrets: dict[str, str]) -> ProviderStatus
             status_text = "金鑰有效（AI Studio 無公開剩餘額度 API）"
         except Exception as e:
             status_text = f"金鑰驗證失敗: {str(e)[:45]}"
-    elif (Path.home() / ".gemini" / "antigravity").exists():
+    elif (Path.home() / ".gemini" / "antigravity").exists() and not status_text:
         plan = "本機環境"
         status_text = "已偵測 ~/.gemini（每日 UTC 00:00 重置）"
 

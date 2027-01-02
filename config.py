@@ -120,11 +120,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "refresh_interval_min": 3,
     "opacity": 0.92,
     "compact_mode": False,
+    "percent_display_mode": "remaining",  # "remaining" | "used"
     "collapse_on_click_outside": True,
     "start_with_windows": False,
     "orb_pos": None,  # [x, y] or None
     "warmup_prompt": "hi",
     "missed_job_policy": "ask",  # "ask" | "run_once" | "skip"
+    "keep_awake_for_uia_jobs": True,
     "auto_warmup": {
         # provider_id -> {"enabled": False, "time": "08:00", "last_date": ""}
     },
@@ -135,6 +137,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "grok": 20.0,
     },
     "copilot_use_gh_cli": True,
+    "orb_pinned_providers": [],  # empty = track all enabled providers on the floating orb
+    "gemini_account_mode": "all",  # "all" | "follow" | "single"
+    "gemini_selected_account": "",
+    "gemini_monitored_accounts": [],  # empty = all enabled Cockpit accounts
     "manual_entries": {
         "custom": {
             "custom_name": "自訂 AI 服務",

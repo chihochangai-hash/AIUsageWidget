@@ -14,7 +14,14 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from config import LOG_PATH, load_config, load_secrets, save_config, save_secrets
 from i18n import set_language, t
 from models import ProviderStatus, TAIPEI_TZ
-from providers import PROVIDERS, detect_local_providers, fetch_provider
+from providers import (
+    PROVIDERS,
+    add_antigravity_account_oauth,
+    detect_local_providers,
+    fetch_provider,
+    list_antigravity_accounts,
+    switch_antigravity_cockpit_account,
+)
 from scheduler import (
     ScheduledJob,
     execute_job,
@@ -22,6 +29,7 @@ from scheduler import (
     find_missed_jobs,
     load_jobs,
     save_jobs,
+    set_keep_awake,
 )
 from tray import AppTrayIcon
 from ui_orb import FloatingOrb
@@ -89,6 +97,16 @@ class JobRunWorker(QRunnable):
         self.signals.finished.emit((self.job.job_id, ok, summary, log_file))
 
 
+class AddGeminiAccountWorker(QRunnable):
+    def __init__(self) -> None:
+        super().__init__()
+        self.signals = WorkerSignals()
+
+    def run(self) -> None:
+        ok, msg = add_antigravity_account_oauth(timeout_sec=180)
+        self.signals.finished.emit((ok, msg))
+
+
 class AppController(QObject):
     def __init__(self, app: QApplication, start_expanded: bool = False, start_tab: int = 0) -> None:
         super().__init__()
@@ -108,6 +126,7 @@ class AppController(QObject):
         self.sending_ids: set[str] = set()
         self.running_job_ids: set[str] = set()
         self._fetch_in_flight = False
+        self._oauth_in_flight = False
         self._last_collapse_ts = 0.0
         self._modal_open = False
 
@@ -120,12 +139,18 @@ class AppController(QObject):
         self.panel = UsagePanelWidget()
         self.panel.apply_opacity(self.cfg.get("opacity", 0.92))
         self.panel.set_compact_mode(bool(self.cfg.get("compact_mode", False)))
+        self.panel.set_percent_display_mode(str(self.cfg.get("percent_display_mode", "remaining")))
         self.panel.set_collapse_on_outside(bool(self.cfg.get("collapse_on_click_outside", True)))
         self.panel.refresh_requested.connect(self.refresh_all)
         self.panel.settings_requested.connect(self.open_settings)
         self.panel.compact_toggled.connect(self._on_compact_toggled)
+        self.panel.percent_mode_toggled.connect(self._on_percent_mode_toggled)
         self.panel.collapse_requested.connect(self.collapse_panel)
         self.panel.warmup_requested.connect(self.trigger_warmup)
+        self.panel.orb_pin_toggled.connect(self._on_orb_pin_toggled)
+        self.panel.gemini_account_mode_changed.connect(self._on_gemini_account_mode_changed)
+        self.panel.gemini_cockpit_switch_requested.connect(self._on_gemini_cockpit_switch)
+        self.panel.gemini_add_account_requested.connect(self._on_gemini_add_account)
 
         # Schedule panel signals
         self.panel.job_add_requested.connect(self.add_job)
@@ -274,6 +299,11 @@ class AppController(QObject):
         if self.panel.isVisible():
             self._position_panel_near_orb()
 
+    def _on_percent_mode_toggled(self, mode: str) -> None:
+        self.cfg["percent_display_mode"] = "remaining" if mode == "remaining" else "used"
+        save_config(self.cfg)
+        self._render_ui()
+
     def _enabled_provider_ids(self) -> list[str]:
         enabled = self.cfg.get("enabled_providers") or {}
         return [p.provider_id for p in PROVIDERS if enabled.get(p.provider_id, False)]
@@ -297,29 +327,133 @@ class AppController(QObject):
         self._render_ui()
         self._check_scheduled_jobs()
 
-    def _render_ui(self) -> None:
-        self.panel.update_providers(self.statuses, self.secrets, self.warmup_notes, self.sending_ids)
-        self.panel.update_jobs(self.jobs, self.running_job_ids)
+    def _on_gemini_account_mode_changed(self, mode: str, account_id: str) -> None:
+        self.cfg["gemini_account_mode"] = mode
+        if mode == "single" and account_id:
+            self.cfg["gemini_selected_account"] = account_id
+        save_config(self.cfg)
+        self.warmup_notes.pop("gemini", None)
+        self._render_ui()
+        if self.panel.isVisible():
+            self._position_panel_near_orb()
+        if self._fetch_in_flight:
+            QTimer.singleShot(800, self.refresh_all)
+        else:
+            self.refresh_all()
 
+    def _on_gemini_cockpit_switch(self, account_id: str) -> None:
+        ok, msg = switch_antigravity_cockpit_account(account_id)
+        logger.info("Switch Cockpit account %s ok=%s msg=%s", account_id, ok, msg)
+        self.warmup_notes["gemini"] = msg
+        self._render_ui()
+        if ok:
+            if self._fetch_in_flight:
+                QTimer.singleShot(800, self.refresh_all)
+            else:
+                self.refresh_all()
+
+    def _on_orb_pin_toggled(self, provider_id: str, pinned: bool) -> None:
+        enabled_ids = self._enabled_provider_ids()
+        current = list(self.cfg.get("orb_pinned_providers") or [])
+        if not current:
+            # Empty meant "all enabled providers pinned"; materialize before modifying
+            current = list(enabled_ids)
+        if pinned:
+            if provider_id not in current:
+                current.append(provider_id)
+        else:
+            current = [pid for pid in current if pid != provider_id]
+            # Keep a sentinel if user explicitly unchecked everything so it doesn't revert to "all"
+            if not current:
+                current = ["__none__"]
+        # Clean up sentinel if any real provider is pinned
+        real = [pid for pid in current if pid != "__none__"]
+        if real and set(real) >= set(enabled_ids):
+            self.cfg["orb_pinned_providers"] = []
+        else:
+            self.cfg["orb_pinned_providers"] = real if real else ["__none__"]
+        save_config(self.cfg)
+        self._render_ui()
+
+    def _on_gemini_add_account(self) -> None:
+        if self._oauth_in_flight:
+            return
+        self._oauth_in_flight = True
+        self.warmup_notes["gemini"] = t("oauth_opening_browser")
+        self._render_ui()
+        worker = AddGeminiAccountWorker()
+        worker.signals.finished.connect(self._on_gemini_add_account_finished)
+        self.pool.start(worker)
+
+    def _on_gemini_add_account_finished(self, payload: tuple[bool, str]) -> None:
+        ok, msg = payload
+        self._oauth_in_flight = False
+        logger.info("Add Gemini account ok=%s msg=%s", ok, msg)
+        self.warmup_notes["gemini"] = msg
+        self._render_ui()
+        if ok:
+            if self._fetch_in_flight:
+                QTimer.singleShot(800, self.refresh_all)
+            else:
+                self.refresh_all()
+
+    def _sync_keep_awake(self) -> int:
+        """Keep display/system awake while any desktop UIA job is pending; return active count."""
+        allow = bool(self.cfg.get("keep_awake_for_uia_jobs", True))
+        pending_uia = [
+            j
+            for j in self.jobs
+            if j.enabled and j.send_mode == "desktop_uia" and j.status in ("等待中", "執行中")
+        ]
+        should_keep = allow and bool(pending_uia)
+        set_keep_awake(should_keep)
+        return len(pending_uia) if should_keep else 0
+
+    def _render_ui(self) -> None:
+        gemini_accounts = list_antigravity_accounts()
+        keep_awake_cnt = self._sync_keep_awake()
+        self.panel.update_providers(
+            self.statuses,
+            self.secrets,
+            self.warmup_notes,
+            self.sending_ids,
+            cfg=self.cfg,
+            gemini_accounts=gemini_accounts,
+        )
+        self.panel.update_jobs(self.jobs, self.running_job_ids, keep_awake_count=keep_awake_cnt)
+
+        pinned_raw = list(self.cfg.get("orb_pinned_providers") or [])
+        pinned_set = set(pinned_raw)
+        show_remaining = str(self.cfg.get("percent_display_mode") or "remaining") == "remaining"
         max_pct: Optional[float] = None
         tip_lines = [t("orb_tooltip_header")]
         for st in self.statuses:
-            mp = st.max_used_percent()
-            if mp is not None and (max_pct is None or mp > max_pct):
-                max_pct = mp
+            is_pinned = (not pinned_set) or (st.provider_id in pinned_set)
+            if is_pinned:
+                mp = st.max_used_percent()
+                if mp is not None and (max_pct is None or mp > max_pct):
+                    max_pct = mp
+            pin_mark = "📌 " if is_pinned else "• "
             if st.windows:
                 w0 = st.windows[0]
-                pct_s = f"{w0.used_percent:.0f}%" if w0.used_percent is not None else "--"
-                tip_lines.append(f"• {st.short_name}: {pct_s} (⏳ {w0.format_countdown()})")
+                if w0.used_percent is not None:
+                    if show_remaining:
+                        disp = max(0.0, min(100.0, 100.0 - w0.used_percent))
+                        pct_s = t("pct_rem_fmt", pct=f"{disp:.0f}")
+                    else:
+                        pct_s = t("pct_used_fmt", pct=f"{w0.used_percent:.0f}")
+                else:
+                    pct_s = "--"
+                tip_lines.append(f"{pin_mark}{st.short_name}: {pct_s} (⏳ {w0.format_countdown()})")
             elif st.error:
-                tip_lines.append(f"• {st.short_name}: {st.error}")
+                tip_lines.append(f"{pin_mark}{st.short_name}: {st.error}")
 
         active_jobs = sum(1 for j in self.jobs if j.enabled and j.status == "等待中")
         if active_jobs:
             tip_lines.append(t("pending_jobs_tip", count=active_jobs))
 
         tooltip = "\n".join(tip_lines)
-        self.orb.set_status(max_pct, tooltip)
+        self.orb.set_status(max_pct, tooltip, show_remaining=show_remaining)
         self.tray.update_color(max_pct)
         self.tray.setToolTip(tooltip[:120])
 
@@ -420,8 +554,11 @@ class AppController(QObject):
             self.panel.set_suppress_auto_collapse(False)
 
     def _check_scheduled_jobs(self) -> None:
+        prev_states = [(j.job_id, j.status) for j in self.jobs]
         due = find_due_jobs(self.jobs, self.statuses, self.running_job_ids)
-        save_jobs(self.jobs)  # persist armed cooldown timestamps if updated
+        save_jobs(self.jobs)  # persist armed cooldown timestamps / unlock-deferred status
+        if [(j.job_id, j.status) for j in self.jobs] != prev_states:
+            self._render_ui()
         for j in due:
             self._start_job_worker(j)
 
@@ -553,6 +690,7 @@ class AppController(QObject):
             self.panel.set_suppress_auto_collapse(False)
 
     def quit_app(self) -> None:
+        set_keep_awake(False)
         self.tray.hide()
         self.panel.close()
         self.orb.close()

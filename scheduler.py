@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 import uuid
@@ -19,6 +21,54 @@ JOBS_PATH = get_app_data_dir() / "jobs.json"
 JOB_LOGS_DIR = get_app_data_dir() / "job_logs"
 JOB_LOGS_DIR.mkdir(parents=True, exist_ok=True)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+_KEEP_AWAKE_ACTIVE = False
+
+
+def set_keep_awake(enable: bool) -> bool:
+    """Prevent Windows idle sleep/display lock while desktop UIA jobs are pending."""
+    global _KEEP_AWAKE_ACTIVE
+    if sys.platform != "win32":
+        _KEEP_AWAKE_ACTIVE = False
+        return False
+    ES_CONTINUOUS = 0x80000000
+    ES_SYSTEM_REQUIRED = 0x00000001
+    ES_DISPLAY_REQUIRED = 0x00000002
+    try:
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enable else ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+        _KEEP_AWAKE_ACTIVE = bool(enable)
+        return _KEEP_AWAKE_ACTIVE
+    except Exception:
+        return False
+
+
+def is_windows_workstation_locked() -> bool:
+    """Return True if Windows is currently on the lock screen / Winlogon desktop."""
+    if sys.platform != "win32":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        DESKTOP_READOBJECTS = 0x0001
+        UOI_NAME = 2
+        hdesk = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+        if not hdesk:
+            # Access denied to Winlogon / secure desktop means workstation is locked
+            return True
+        try:
+            buf = ctypes.create_unicode_buffer(256)
+            needed = ctypes.c_ulong(0)
+            ok = user32.GetUserObjectInformationW(
+                hdesk, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+            )
+            if not ok:
+                return False
+            return buf.value.strip().lower() != "default"
+        finally:
+            user32.CloseDesktop(hdesk)
+    except Exception:
+        return False
 
 
 @dataclass
@@ -320,40 +370,52 @@ def find_due_jobs(
     hhmm_s = taipei_now.strftime("%H:%M")
 
     status_by_pid = {s.provider_id: s for s in statuses}
+    locked = is_windows_workstation_locked()
     due: list[ScheduledJob] = []
 
     for j in jobs:
         if not j.enabled or j.job_id in running_ids:
             continue
 
-        if j.trigger_type in ("datetime", "delay"):
+        is_due = False
+        if j.status == "等待解鎖":
+            # Previously deferred because workstation was locked; fire as soon as unlocked
+            is_due = True
+        elif j.trigger_type in ("datetime", "delay"):
             if j.status == "等待中" and j.run_at_ts > 0 and now_ts >= j.run_at_ts:
-                due.append(j)
-
+                is_due = True
         elif j.trigger_type == "daily":
             if j.daily_time == hhmm_s and j.daily_last_date != today_s:
-                due.append(j)
-
+                is_due = True
         elif j.trigger_type == "after_cooldown":
-            if j.status != "等待中":
-                continue
-            st = status_by_pid.get(j.provider_id)
-            reset_dt = None
-            if st and st.windows:
-                # Pick nearest reset window
-                dts = [w.resets_at for w in st.windows if w.resets_at is not None]
-                if dts:
-                    reset_dt = min(dts)
-            if reset_dt is not None:
-                rts = reset_dt.timestamp()
-                if j.cooldown_armed_reset_ts <= 0:
-                    # Arm to the current upcoming reset timestamp
-                    if rts > now_ts:
-                        j.cooldown_armed_reset_ts = rts
-                elif now_ts >= j.cooldown_armed_reset_ts + 15:
-                    # Cooldown has reached zero (+15s grace buffer)!
-                    due.append(j)
-            elif j.cooldown_armed_reset_ts > 0 and now_ts >= j.cooldown_armed_reset_ts + 15:
-                due.append(j)
+            if j.status == "等待中":
+                st = status_by_pid.get(j.provider_id)
+                reset_dt = None
+                if st and st.windows:
+                    dts = [w.resets_at for w in st.windows if w.resets_at is not None]
+                    if dts:
+                        reset_dt = min(dts)
+                if reset_dt is not None:
+                    rts = reset_dt.timestamp()
+                    if j.cooldown_armed_reset_ts <= 0:
+                        if rts > now_ts:
+                            j.cooldown_armed_reset_ts = rts
+                    elif now_ts >= j.cooldown_armed_reset_ts + 15:
+                        is_due = True
+                elif j.cooldown_armed_reset_ts > 0 and now_ts >= j.cooldown_armed_reset_ts + 15:
+                    is_due = True
+
+        if not is_due:
+            continue
+
+        # Desktop UIA cannot interact with Windows lock screen (Winlogon desktop).
+        # Defer gracefully until unlocked instead of failing permanently.
+        if j.send_mode == "desktop_uia" and locked:
+            if j.status != "等待解鎖":
+                j.status = "等待解鎖"
+                j.last_result = "電腦已鎖定，解鎖回到桌面後將自動補送"
+            continue
+
+        due.append(j)
 
     return due

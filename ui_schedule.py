@@ -148,6 +148,10 @@ class JobEditorDialog(QDialog):
         self.cb_uia_new_chat = QCheckBox(t("cb_uia_new_chat"))
         self.cb_uia_new_chat.setChecked(bool(job.uia_new_chat) if job else False)
         uia_form.addRow(self.cb_uia_new_chat)
+        uia_note = QLabel(t("uia_lock_note"))
+        uia_note.setWordWrap(True)
+        uia_note.setStyleSheet("color: #fbbf24; font-size: 10px;")
+        uia_form.addRow(uia_note)
         form.addRow(self.uia_box)
 
         # Project folder picker
@@ -181,7 +185,7 @@ class JobEditorDialog(QDialog):
         else:
             local_dt = datetime.now(TAIPEI_TZ) + timedelta(minutes=10)
         self.dt_edit.setDateTime(
-            QDateTime(local_dt.year, local_dt.month, local_dt.day, local_dt.hour, local_dt.minute)
+            QDateTime(local_dt.year, local_dt.month, local_dt.day, local_dt.hour, local_dt.minute, 0)
         )
         form.addRow(t("lbl_datetime"), self.dt_edit)
 
@@ -348,6 +352,7 @@ class JobRowWidget(QFrame):
 
         st_color = {
             "等待中": "#94a3b8",
+            "等待解鎖": "#fbbf24",
             "執行中": "#38bdf8",
             "已完成": "#4ade80",
             "失敗": "#f87171",

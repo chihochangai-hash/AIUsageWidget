@@ -45,7 +45,8 @@ class FloatingOrb(QWidget):
         self.setFixedSize(self.SIZE, self.SIZE)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
 
-        self._max_percent: Optional[float] = None
+        self._max_percent: Optional[float] = None  # always stored as used_percent (0-100) for health color
+        self._show_remaining: bool = False
         self._expanded: bool = False
         self._hovered: bool = False
         self._press_global: Optional[QPoint] = None
@@ -53,8 +54,9 @@ class FloatingOrb(QWidget):
         self._dragging: bool = False
         self.setToolTip(t("orb_tooltip_default"))
 
-    def set_status(self, max_percent: Optional[float], tooltip: str) -> None:
+    def set_status(self, max_percent: Optional[float], tooltip: str, show_remaining: bool = False) -> None:
         self._max_percent = max_percent
+        self._show_remaining = show_remaining
         self.setToolTip(tooltip)
         self.update()
 
@@ -148,12 +150,20 @@ class FloatingOrb(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawEllipse(ring_rect)
 
-        # Foreground status progress arc
-        pct = 100.0 if self._max_percent is None else max(4.0, min(100.0, self._max_percent))
+        # Foreground status progress arc (color always follows health: high used = red)
+        if self._max_percent is None:
+            display_pct: Optional[float] = None
+            arc_pct = 100.0
+        elif self._show_remaining:
+            display_pct = max(0.0, min(100.0, 100.0 - self._max_percent))
+            arc_pct = max(4.0, display_pct)
+        else:
+            display_pct = max(0.0, min(100.0, self._max_percent))
+            arc_pct = max(4.0, display_pct)
         arc_pen = QPen(ring_color, 3.4)
         arc_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(arc_pen)
-        span = int(-round(pct / 100.0 * 360.0 * 16))
+        span = int(-round(arc_pct / 100.0 * 360.0 * 16))
         p.drawArc(ring_rect, 90 * 16, span)
 
         # Cute AI mascot face (little cloud-bot head + glowing eyes + tiny antenna sparkle)
@@ -183,12 +193,12 @@ class FloatingOrb(QWidget):
         p.drawArc(QRectF(cx - 4.5, cy + 0.5, 9.0, 5.5), 205 * 16, 130 * 16)
 
         # Tiny numeric badge at bottom if percentage known
-        if self._max_percent is not None:
+        if display_pct is not None:
             p.setPen(QColor(248, 250, 252, 230))
             font = p.font()
             font.setPointSize(7)
             font.setBold(True)
             p.setFont(font)
-            p.drawText(QRectF(0, s - 16.5, s, 12), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, f"{int(round(self._max_percent))}%")
+            p.drawText(QRectF(0, s - 16.5, s, 12), Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter, f"{int(round(display_pct))}%")
 
         p.end()

@@ -3,9 +3,11 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Optional
 
-from PySide6.QtCore import QEvent, QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -35,8 +37,30 @@ def bar_color_css(pct: Optional[float]) -> str:
     return "#22c55e"
 
 
+class _NoCollapseComboBox(QComboBox):
+    """QComboBox that suppresses floating panel auto-collapse while popup is open."""
+
+    def __init__(self, on_popup_changed=None, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._on_popup_changed = on_popup_changed
+
+    def showPopup(self) -> None:
+        if self._on_popup_changed:
+            self._on_popup_changed(True)
+        super().showPopup()
+
+    def hidePopup(self) -> None:
+        super().hidePopup()
+        if self._on_popup_changed:
+            QTimer.singleShot(180, lambda: self._on_popup_changed(False))
+
+
 class ProviderRowWidget(QFrame):
     warmup_clicked = Signal(str)
+    orb_pin_toggled = Signal(str, bool)  # (provider_id, pinned)
+    gemini_mode_changed = Signal(str, str)  # (mode, account_id)
+    gemini_switch_cockpit = Signal(str)  # account_id
+    gemini_add_account = Signal()
 
     def __init__(
         self,
@@ -46,11 +70,23 @@ class ProviderRowWidget(QFrame):
         warmup_tooltip: str,
         warmup_note: str = "",
         sending: bool = False,
+        orb_pinned: bool = True,
+        show_remaining: bool = False,
+        gemini_accounts: Optional[list[dict[str, Any]]] = None,
+        gemini_mode: str = "all",
+        gemini_selected: str = "",
+        on_popup_changed=None,
     ) -> None:
         super().__init__()
         self.provider_id = status.provider_id
         self.status = status
         self.compact = compact
+        self._orb_pinned = orb_pinned
+        self._show_remaining = show_remaining
+        self._gemini_accounts = gemini_accounts or []
+        self._gemini_mode = gemini_mode
+        self._gemini_selected = gemini_selected
+        self._on_popup_changed = on_popup_changed
         self.setObjectName("providerRow")
         self.setStyleSheet(
             """
@@ -69,7 +105,14 @@ class ProviderRowWidget(QFrame):
         if status.source_label:
             tip_lines.append(t("tip_source", src=status.source_label))
         for w in status.windows:
-            pct_s = f"{w.used_percent:.0f}%" if w.used_percent is not None else t("unknown_pct")
+            if w.used_percent is not None:
+                if self._show_remaining:
+                    disp_pct = max(0.0, min(100.0, 100.0 - w.used_percent))
+                    pct_s = t("pct_rem_fmt", pct=f"{disp_pct:.0f}")
+                else:
+                    pct_s = t("pct_used_fmt", pct=f"{w.used_percent:.0f}")
+            else:
+                pct_s = t("unknown_pct")
             tip_lines.append(f"• {w.label}: {pct_s} | " + t("tip_reset", dt=w.format_reset_taipei()))
             if w.detail:
                 tip_lines.append(f"  {w.detail}")
@@ -132,9 +175,14 @@ class ProviderRowWidget(QFrame):
 
         primary = st.windows[0] if st.windows else None
         if primary and primary.used_percent is not None:
+            disp_pct = (
+                max(0.0, min(100.0, 100.0 - primary.clamped_percent()))
+                if self._show_remaining
+                else primary.clamped_percent()
+            )
             bar = QProgressBar()
             bar.setRange(0, 100)
-            bar.setValue(int(round(primary.clamped_percent())))
+            bar.setValue(int(round(disp_pct)))
             bar.setTextVisible(False)
             bar.setFixedHeight(7)
             bar.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -147,7 +195,7 @@ class ProviderRowWidget(QFrame):
             )
             lay.addWidget(bar, 1)
 
-            pct_lbl = QLabel(f"{int(round(primary.used_percent))}%")
+            pct_lbl = QLabel(f"{int(round(disp_pct))}%")
             pct_lbl.setFixedWidth(34)
             pct_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             pct_lbl.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 11px;")
@@ -196,8 +244,145 @@ class ProviderRowWidget(QFrame):
             hdr.addWidget(badge)
 
         hdr.addStretch(1)
+
+        pin_cb = QCheckBox(t("cb_orb_pin_short"))
+        pin_cb.setChecked(self._orb_pinned)
+        pin_cb.setToolTip(t("tip_orb_pin"))
+        pin_cb.setCursor(Qt.CursorShape.PointingHandCursor)
+        pin_cb.setStyleSheet(
+            """
+            QCheckBox {
+                color: #94a3b8;
+                font-size: 10px;
+                spacing: 3px;
+            }
+            QCheckBox:checked { color: #7dd3fc; }
+            QCheckBox::indicator {
+                width: 12px;
+                height: 12px;
+                border-radius: 3px;
+                border: 1px solid rgba(148, 163, 184, 110);
+                background: rgba(15, 23, 42, 160);
+            }
+            QCheckBox::indicator:checked {
+                background: #0284c7;
+                border: 1px solid #38bdf8;
+            }
+            """
+        )
+        pin_cb.toggled.connect(lambda checked: self.orb_pin_toggled.emit(self.provider_id, checked))
+        hdr.addWidget(pin_cb)
+
         hdr.addWidget(self._make_warmup_btn(can_send, tip, sending))
         outer.addLayout(hdr)
+
+        # Gemini / Antigravity Cockpit account switcher, multi-account toggle & add-account button
+        if st.provider_id == "gemini":
+            acc_bar = QHBoxLayout()
+            acc_bar.setSpacing(5)
+
+            if self._gemini_accounts:
+                cmb = _NoCollapseComboBox(on_popup_changed=self._on_popup_changed)
+                cmb.setFixedHeight(22)
+                cmb.setCursor(Qt.CursorShape.PointingHandCursor)
+                cmb.setStyleSheet(
+                    """
+                    QComboBox {
+                        background-color: rgba(15, 23, 42, 185);
+                        color: #e2e8f0;
+                        border: 1px solid rgba(148, 163, 184, 65);
+                        border-radius: 5px;
+                        padding: 1px 6px;
+                        font-size: 10px;
+                    }
+                    QComboBox:hover { border: 1px solid rgba(56, 189, 248, 130); }
+                    QComboBox::drop-down { border: none; width: 16px; }
+                    QComboBox QAbstractItemView {
+                        background-color: #0f172a;
+                        color: #f1f5f9;
+                        selection-background-color: #1e3a5f;
+                        border: 1px solid #475569;
+                        font-size: 11px;
+                    }
+                    """
+                )
+                cmb.addItem(t("gemini_all_accounts", count=len(self._gemini_accounts)), ("all", ""))
+                cmb.addItem(t("gemini_follow_cockpit"), ("follow", ""))
+                for acc in self._gemini_accounts:
+                    prefix = "★ " if acc.get("is_current") else "   "
+                    suffix = t("gemini_needs_relogin") if acc.get("needs_login") else ""
+                    cmb.addItem(f"{prefix}{acc['email']}{suffix}", ("single", acc["id"]))
+
+                # Select current value
+                target_idx = 0
+                if self._gemini_mode == "follow":
+                    target_idx = 1
+                elif self._gemini_mode == "single" and self._gemini_selected:
+                    for i in range(2, cmb.count()):
+                        data = cmb.itemData(i)
+                        if data and data[1] == self._gemini_selected:
+                            target_idx = i
+                            break
+                cmb.setCurrentIndex(target_idx)
+
+                def _on_acc_changed(idx: int, box=cmb) -> None:
+                    data = box.itemData(idx)
+                    if isinstance(data, tuple) and len(data) == 2:
+                        self.gemini_mode_changed.emit(str(data[0]), str(data[1]))
+
+                cmb.currentIndexChanged.connect(_on_acc_changed)
+                acc_bar.addWidget(cmb, 1)
+
+                # In single-account mode, allow switching Cockpit's active account with one click
+                if self._gemini_mode == "single" and self._gemini_selected:
+                    cur_acc = next((a for a in self._gemini_accounts if a["id"] == self._gemini_selected), None)
+                    if cur_acc and not cur_acc.get("is_current") and not cur_acc.get("needs_login"):
+                        btn_sw = QPushButton(t("btn_set_active"))
+                        btn_sw.setFixedHeight(22)
+                        btn_sw.setCursor(Qt.CursorShape.PointingHandCursor)
+                        btn_sw.setToolTip(t("tip_set_active"))
+                        btn_sw.setStyleSheet(
+                            """
+                            QPushButton {
+                                background-color: rgba(34, 197, 94, 42);
+                                color: #bbf7d0;
+                                border: 1px solid rgba(34, 197, 94, 110);
+                                border-radius: 5px;
+                                padding: 0px 7px;
+                                font-size: 10px;
+                                font-weight: 600;
+                            }
+                            QPushButton:hover { background-color: rgba(34, 197, 94, 85); }
+                            """
+                        )
+                        aid = self._gemini_selected
+                        btn_sw.clicked.connect(lambda _=False, a=aid: self.gemini_switch_cockpit.emit(a))
+                        acc_bar.addWidget(btn_sw)
+            else:
+                acc_bar.addStretch(1)
+
+            btn_add = QPushButton(t("btn_add_account"))
+            btn_add.setFixedHeight(22)
+            btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn_add.setToolTip(t("tip_add_account"))
+            btn_add.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(56, 189, 248, 38);
+                    color: #e0f2fe;
+                    border: 1px solid rgba(56, 189, 248, 100);
+                    border-radius: 5px;
+                    padding: 0px 7px;
+                    font-size: 10px;
+                    font-weight: 600;
+                }
+                QPushButton:hover { background-color: rgba(56, 189, 248, 85); }
+                """
+            )
+            btn_add.clicked.connect(self.gemini_add_account.emit)
+            acc_bar.addWidget(btn_add)
+
+            outer.addLayout(acc_bar)
 
         if st.windows:
             for w in st.windows:
@@ -215,8 +400,14 @@ class ProviderRowWidget(QFrame):
                     row.addWidget(det)
 
                 col = bar_color_css(w.used_percent)
+                disp_pct: Optional[float] = None
                 if w.used_percent is not None:
-                    pct_lbl = QLabel(f"{w.used_percent:.0f}%")
+                    disp_pct = (
+                        max(0.0, min(100.0, 100.0 - w.clamped_percent()))
+                        if self._show_remaining
+                        else w.clamped_percent()
+                    )
+                    pct_lbl = QLabel(f"{disp_pct:.0f}%")
                     pct_lbl.setStyleSheet(f"color: {col}; font-weight: 700; font-size: 11px;")
                     row.addWidget(pct_lbl)
 
@@ -226,10 +417,10 @@ class ProviderRowWidget(QFrame):
                 row.addWidget(cd_lbl)
                 outer.addLayout(row)
 
-                if w.used_percent is not None:
+                if disp_pct is not None:
                     bar = QProgressBar()
                     bar.setRange(0, 100)
-                    bar.setValue(int(round(w.clamped_percent())))
+                    bar.setValue(int(round(disp_pct)))
                     bar.setTextVisible(False)
                     bar.setFixedHeight(6)
                     bar.setStyleSheet(
@@ -273,8 +464,13 @@ class UsagePanelWidget(QWidget):
     refresh_requested = Signal()
     settings_requested = Signal()
     compact_toggled = Signal(bool)
+    percent_mode_toggled = Signal(str)  # "remaining" | "used"
     collapse_requested = Signal()
     warmup_requested = Signal(str)
+    orb_pin_toggled = Signal(str, bool)  # (provider_id, pinned)
+    gemini_account_mode_changed = Signal(str, str)  # (mode, account_id)
+    gemini_cockpit_switch_requested = Signal(str)  # account_id
+    gemini_add_account_requested = Signal()
 
     # Schedule actions
     job_add_requested = Signal()
@@ -295,6 +491,7 @@ class UsagePanelWidget(QWidget):
         self.setFixedWidth(404)
 
         self._compact = False
+        self._percent_mode = "remaining"
         self._opacity = 0.92
         self._collapse_on_outside = True
         self._suppress_auto_collapse = False
@@ -326,6 +523,10 @@ class UsagePanelWidget(QWidget):
         header.addWidget(self.updated_lbl)
 
         header.addStretch(1)
+
+        self.btn_pct_mode = self._header_btn(t("btn_pct_rem"), t("tip_pct_mode"))
+        self.btn_pct_mode.clicked.connect(self._toggle_percent_mode)
+        header.addWidget(self.btn_pct_mode)
 
         self.btn_compact = self._header_btn(t("btn_compact"), t("tip_compact"))
         self.btn_compact.clicked.connect(self._toggle_compact)
@@ -417,6 +618,13 @@ class UsagePanelWidget(QWidget):
         )
         add_btn.clicked.connect(self.job_add_requested.emit)
         sched_lay.addWidget(add_btn)
+
+        self.keep_awake_lbl = QLabel("")
+        self.keep_awake_lbl.setWordWrap(True)
+        self.keep_awake_lbl.setStyleSheet("color: #fbbf24; font-size: 10px;")
+        self.keep_awake_lbl.setVisible(False)
+        sched_lay.addWidget(self.keep_awake_lbl)
+
         self.stack.addWidget(sched_page)
 
         self.set_active_tab(0)
@@ -461,6 +669,8 @@ class UsagePanelWidget(QWidget):
 
     def retranslate(self) -> None:
         self.title_lbl.setText(t("app_title"))
+        self.btn_pct_mode.setText(t("btn_pct_rem") if self._percent_mode == "remaining" else t("btn_pct_used"))
+        self.btn_pct_mode.setToolTip(t("tip_pct_mode"))
         self.btn_compact.setText(t("btn_detailed") if self._compact else t("btn_compact"))
         self.btn_compact.setToolTip(t("tip_compact"))
         self.btn_refresh.setToolTip(t("tip_refresh"))
@@ -484,6 +694,7 @@ class UsagePanelWidget(QWidget):
         self.btn_tab_usage.setStyleSheet(active_css if idx == 0 else idle_css)
         self.btn_tab_schedule.setStyleSheet(active_css if idx == 1 else idle_css)
         self.btn_compact.setVisible(idx == 0)
+        self.btn_pct_mode.setVisible(idx == 0)
 
     def apply_opacity(self, opacity: float) -> None:
         self._opacity = max(0.55, min(1.0, float(opacity)))
@@ -502,6 +713,15 @@ class UsagePanelWidget(QWidget):
         self._compact = compact
         self.btn_compact.setText(t("btn_detailed") if compact else t("btn_compact"))
 
+    def set_percent_display_mode(self, mode: str) -> None:
+        self._percent_mode = "remaining" if mode == "remaining" else "used"
+        self.btn_pct_mode.setText(t("btn_pct_rem") if self._percent_mode == "remaining" else t("btn_pct_used"))
+
+    def _toggle_percent_mode(self) -> None:
+        new_mode = "used" if self._percent_mode == "remaining" else "remaining"
+        self.set_percent_display_mode(new_mode)
+        self.percent_mode_toggled.emit(new_mode)
+
     def set_collapse_on_outside(self, enabled: bool) -> None:
         self._collapse_on_outside = enabled
 
@@ -519,6 +739,8 @@ class UsagePanelWidget(QWidget):
         secrets: dict[str, str],
         warmup_notes: dict[str, str],
         sending_ids: set[str],
+        cfg: Optional[dict[str, Any]] = None,
+        gemini_accounts: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         self._rows.clear()
         while self.list_layout.count():
@@ -526,6 +748,14 @@ class UsagePanelWidget(QWidget):
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+
+        cfg_map = cfg or {}
+        g_mode = str(cfg_map.get("gemini_account_mode") or "all")
+        g_selected = str(cfg_map.get("gemini_selected_account") or "")
+        show_remaining = str(cfg_map.get("percent_display_mode") or "remaining") == "remaining"
+        self.set_percent_display_mode("remaining" if show_remaining else "used")
+        pinned_list = cfg_map.get("orb_pinned_providers") or []
+        pinned_set = set(pinned_list)
 
         if not statuses:
             empty = QLabel(t("empty_providers"))
@@ -535,6 +765,7 @@ class UsagePanelWidget(QWidget):
         else:
             for st in statuses:
                 ok, tip = can_warmup(st.provider_id, secrets)
+                is_pinned = (not pinned_set) or (st.provider_id in pinned_set)
                 row = ProviderRowWidget(
                     st,
                     compact=self._compact,
@@ -542,8 +773,18 @@ class UsagePanelWidget(QWidget):
                     warmup_tooltip=tip,
                     warmup_note=warmup_notes.get(st.provider_id, ""),
                     sending=(st.provider_id in sending_ids),
+                    orb_pinned=is_pinned,
+                    show_remaining=show_remaining,
+                    gemini_accounts=gemini_accounts if st.provider_id == "gemini" else None,
+                    gemini_mode=g_mode,
+                    gemini_selected=g_selected,
+                    on_popup_changed=self.set_suppress_auto_collapse,
                 )
                 row.warmup_clicked.connect(self.warmup_requested.emit)
+                row.orb_pin_toggled.connect(self.orb_pin_toggled.emit)
+                row.gemini_mode_changed.connect(self.gemini_account_mode_changed.emit)
+                row.gemini_switch_cockpit.connect(self.gemini_cockpit_switch_requested.emit)
+                row.gemini_add_account.connect(self.gemini_add_account_requested.emit)
                 self._rows.append(row)
                 self.list_layout.addWidget(row)
 
@@ -551,17 +792,35 @@ class UsagePanelWidget(QWidget):
         now_s = datetime.now(TAIPEI_TZ).strftime("%H:%M")
         self.updated_lbl.setText(t("updated_at", time=now_s))
 
-        row_h = 42 if self._compact else 92
-        desired_h = min(610, max(280, 126 + max(1, len(statuses)) * row_h))
+        if self._compact:
+            desired_h = min(610, max(280, 126 + max(1, len(statuses)) * 42))
+        else:
+            est_rows_h = 0
+            for st in statuses:
+                win_cnt = max(1, len(st.windows))
+                extra = 28 if (st.provider_id == "gemini" and gemini_accounts) else 0
+                est_rows_h += 48 + win_cnt * 32 + extra
+            desired_h = min(640, max(280, 126 + est_rows_h))
         self.setFixedHeight(desired_h)
 
-    def update_jobs(self, jobs: list[ScheduledJob], running_ids: set[str]) -> None:
+    def update_jobs(
+        self,
+        jobs: list[ScheduledJob],
+        running_ids: set[str],
+        keep_awake_count: int = 0,
+    ) -> None:
         self._job_rows.clear()
         while self.sched_layout.count():
             item = self.sched_layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+
+        if keep_awake_count > 0:
+            self.keep_awake_lbl.setText(t("keep_awake_active", count=keep_awake_count))
+            self.keep_awake_lbl.setVisible(True)
+        else:
+            self.keep_awake_lbl.setVisible(False)
 
         active_cnt = sum(1 for j in jobs if j.enabled and j.status == "等待中")
         self.btn_tab_schedule.setText(t("tab_schedule_count", count=active_cnt) if active_cnt else t("tab_schedule"))

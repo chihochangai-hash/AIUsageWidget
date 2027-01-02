@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from config import is_start_with_windows_enabled, set_start_with_windows
 from i18n import t
-from providers import PROVIDERS
+from providers import PROVIDERS, list_antigravity_accounts
 from warmup import can_warmup
 
 
@@ -74,10 +74,13 @@ class SettingsDialog(QDialog):
         main_lay.addWidget(self.tabs)
 
         self._provider_checks: dict[str, QCheckBox] = {}
+        self._orb_pin_checks: dict[str, QCheckBox] = {}
         self._auto_warmup_checks: dict[str, QCheckBox] = {}
         self._auto_warmup_times: dict[str, QTimeEdit] = {}
         self._secret_inputs: dict[str, QLineEdit] = {}
         self._budget_inputs: dict[str, QDoubleSpinBox] = {}
+        self._gemini_monitor_checks: dict[str, QCheckBox] = {}
+        self._gemini_accounts = list_antigravity_accounts()
 
         self._build_providers_tab()
         self._build_keys_tab()
@@ -109,6 +112,7 @@ class SettingsDialog(QDialog):
 
         enabled_map = self.cfg.get("enabled_providers") or {}
         auto_map = self.cfg.get("auto_warmup") or {}
+        pinned_set = set(self.cfg.get("orb_pinned_providers") or [])
 
         for p in PROVIDERS:
             box = QWidget()
@@ -131,6 +135,12 @@ class SettingsDialog(QDialog):
             badge.setStyleSheet(f"background: {badge_bg}; color: {badge_fg}; border-radius: 4px; padding: 1px 6px; font-size: 10px;")
             top.addWidget(badge)
             top.addStretch(1)
+
+            pin_cb = QCheckBox(t("cb_orb_pin_setting"))
+            pin_cb.setChecked((not pinned_set) or (p.provider_id in pinned_set))
+            pin_cb.setToolTip(t("tip_orb_pin"))
+            self._orb_pin_checks[p.provider_id] = pin_cb
+            top.addWidget(pin_cb)
 
             # Optional per-provider daily auto-warmup HH:MM
             ok_warmup, w_tip = can_warmup(p.provider_id, self.secrets)
@@ -208,6 +218,47 @@ class SettingsDialog(QDialog):
         form.addRow(self.cb_gh_cli)
         lay.addWidget(grp_keys)
 
+        # Antigravity Cockpit / Gemini multi-account monitoring
+        if self._gemini_accounts:
+            grp_ag = QGroupBox(t("grp_gemini_multi", count=len(self._gemini_accounts)))
+            ag_lay = QVBoxLayout(grp_ag)
+            ag_lay.setSpacing(6)
+
+            mode_row = QHBoxLayout()
+            mode_row.addWidget(QLabel(t("lbl_gemini_mode")))
+            self.cmb_gemini_mode = QComboBox()
+            self.cmb_gemini_mode.addItem(t("gemini_mode_all"), "all")
+            self.cmb_gemini_mode.addItem(t("gemini_mode_follow"), "follow")
+            self.cmb_gemini_mode.addItem(t("gemini_mode_single"), "single")
+            cur_gmode = str(self.cfg.get("gemini_account_mode") or "all")
+            midx = self.cmb_gemini_mode.findData(cur_gmode)
+            self.cmb_gemini_mode.setCurrentIndex(midx if midx >= 0 else 0)
+            mode_row.addWidget(self.cmb_gemini_mode, 1)
+            ag_lay.addLayout(mode_row)
+
+            btn_row = QHBoxLayout()
+            btn_row.addWidget(QLabel(t("lbl_gemini_check_hint")))
+            btn_row.addStretch(1)
+            btn_sel_all = QPushButton(t("btn_sel_all"))
+            btn_sel_none = QPushButton(t("btn_sel_none"))
+            btn_sel_all.clicked.connect(lambda: [cb.setChecked(True) for cb in self._gemini_monitor_checks.values()])
+            btn_sel_none.clicked.connect(lambda: [cb.setChecked(False) for cb in self._gemini_monitor_checks.values()])
+            btn_row.addWidget(btn_sel_all)
+            btn_row.addWidget(btn_sel_none)
+            ag_lay.addLayout(btn_row)
+
+            monitored_set = set(self.cfg.get("gemini_monitored_accounts") or [])
+            for acc in self._gemini_accounts:
+                tag = t("tag_current_acc") if acc.get("is_current") else ""
+                if acc.get("needs_login"):
+                    tag += t("tag_corrupt_acc")
+                cb = QCheckBox(f"{acc['email']}{tag}")
+                cb.setChecked((not monitored_set) or (acc["id"] in monitored_set))
+                self._gemini_monitor_checks[acc["id"]] = cb
+                ag_lay.addWidget(cb)
+
+            lay.addWidget(grp_ag)
+
         # Monthly budgets for API providers
         grp_budget = QGroupBox(t("grp_budget"))
         bform = QFormLayout(grp_budget)
@@ -263,12 +314,7 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(tab)
         lay.setSpacing(10)
 
-        note = QLabel(
-            "定時送出 Prompt 排程整合自 AgentPromptTimer，支援兩種模式：\n"
-            "• 背景 CLI 續跑：在指定專案目錄無黑窗執行（如 claude -c -p、codex exec resume --last）。\n"
-            "• 桌面視窗 UIA 送出：自動找 ChatGPT / Claude / Antigravity / Cursor 或自訂視窗貼上送出。\n"
-            "• 支援「冷卻結束後自動送出」，可在 AI 重置倒數歸零時自動接續專案。"
-        )
+        note = QLabel(t("sched_tab_note"))
         note.setWordWrap(True)
         note.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         lay.addWidget(note)
@@ -282,9 +328,13 @@ class SettingsDialog(QDialog):
         idx = self.cmb_missed.findData(cur_pol)
         self.cmb_missed.setCurrentIndex(idx if idx >= 0 else 0)
         form.addRow(t("lbl_missed_policy"), self.cmb_missed)
+
+        self.cb_keep_awake = QCheckBox(t("cb_keep_awake"))
+        self.cb_keep_awake.setChecked(bool(self.cfg.get("keep_awake_for_uia_jobs", True)))
+        form.addRow(self.cb_keep_awake)
         lay.addLayout(form)
 
-        tip = QLabel("提示：請直接點擊主懸浮面板上的「⏰ 排程送出」分頁來新增、編輯、立即執行或檢視各排程的執行紀錄。")
+        tip = QLabel(t("sched_tab_tip"))
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #7dd3fc; font-size: 11px;")
         lay.addWidget(tip)
@@ -331,6 +381,14 @@ class SettingsDialog(QDialog):
         self.cb_compact.setChecked(bool(self.cfg.get("compact_mode", False)))
         form.addRow(self.cb_compact)
 
+        self.cmb_percent_mode = QComboBox()
+        self.cmb_percent_mode.addItem(t("pmode_remaining"), "remaining")
+        self.cmb_percent_mode.addItem(t("pmode_used"), "used")
+        cur_pmode = str(self.cfg.get("percent_display_mode") or "remaining")
+        pidx = self.cmb_percent_mode.findData(cur_pmode)
+        self.cmb_percent_mode.setCurrentIndex(pidx if pidx >= 0 else 0)
+        form.addRow(t("lbl_percent_mode"), self.cmb_percent_mode)
+
         self.cb_click_outside = QCheckBox(t("cb_click_outside"))
         self.cb_click_outside.setChecked(bool(self.cfg.get("collapse_on_click_outside", True)))
         form.addRow(self.cb_click_outside)
@@ -349,6 +407,13 @@ class SettingsDialog(QDialog):
         self.cfg["enabled_providers"] = {
             pid: cb.isChecked() for pid, cb in self._provider_checks.items()
         }
+        pinned_ids = [pid for pid, cb in self._orb_pin_checks.items() if cb.isChecked()]
+        if len(pinned_ids) == len(self._orb_pin_checks):
+            self.cfg["orb_pinned_providers"] = []
+        elif not pinned_ids:
+            self.cfg["orb_pinned_providers"] = ["__none__"]
+        else:
+            self.cfg["orb_pinned_providers"] = pinned_ids
         auto_map = self.cfg.get("auto_warmup") or {}
         for pid, cb in self._auto_warmup_checks.items():
             prev = auto_map.get(pid) or {}
@@ -364,6 +429,14 @@ class SettingsDialog(QDialog):
             self.secrets[key_name] = le.text().strip()
 
         self.cfg["copilot_use_gh_cli"] = self.cb_gh_cli.isChecked()
+        if self._gemini_accounts and hasattr(self, "cmb_gemini_mode"):
+            self.cfg["gemini_account_mode"] = str(self.cmb_gemini_mode.currentData() or "all")
+            checked_ids = [aid for aid, cb in self._gemini_monitor_checks.items() if cb.isChecked()]
+            # Store empty list when all are checked so newly added accounts are auto-included
+            if len(checked_ids) == len(self._gemini_monitor_checks):
+                self.cfg["gemini_monitored_accounts"] = []
+            else:
+                self.cfg["gemini_monitored_accounts"] = checked_ids
         budgets = self.cfg.get("budgets_usd") or {}
         for pid, sp in self._budget_inputs.items():
             budgets[pid] = float(sp.value())
@@ -386,7 +459,9 @@ class SettingsDialog(QDialog):
         self.cfg["opacity"] = self.sld_opacity.value() / 100.0
         self.cfg["warmup_prompt"] = self.ed_warmup_prompt.text().strip() or "hi"
         self.cfg["missed_job_policy"] = str(self.cmb_missed.currentData())
+        self.cfg["keep_awake_for_uia_jobs"] = self.cb_keep_awake.isChecked()
         self.cfg["compact_mode"] = self.cb_compact.isChecked()
+        self.cfg["percent_display_mode"] = str(self.cmb_percent_mode.currentData() or "remaining")
         self.cfg["collapse_on_click_outside"] = self.cb_click_outside.isChecked()
         self.cfg["start_with_windows"] = self.cb_autostart.isChecked()
         set_start_with_windows(self.cb_autostart.isChecked())
